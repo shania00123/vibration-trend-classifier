@@ -111,36 +111,49 @@ def _floor_set(t, y):
         if prefix_only and it > 0:
             break  # a later prefix split is the baseline before a rise/step, not floor
         if prefix_only:
-            # rise prefix: high cluster itself rises -> low cluster is earlier baseline
+            # Rise prefix: high cluster itself rises from its first readings
+            # -> low cluster is earlier baseline. But if the high cluster
+            # starts with a flat baseline segment, that segment is the
+            # baseline and the low cluster is an inactive floor block
+            # before it, even when a later step/rise lifts the high tail.
             ht = [t[i] for i in high_sorted]
             hy = [y[i] for i in high_sorted]
             if len(ht) >= 6 and ht[-1] > ht[0]:
                 third = max(1, len(hy) // 3)
                 rise_hi = _med(hy[-third:]) - _med(hy[:third])
                 if rise_hi > 0.3:
-                    break
+                    ne = 0
+                    while ne < len(ht) and ht[ne] < ht[0] + 8.0:
+                        ne += 1
+                    ne = max(ne, min(6, len(ht)))
+                    half = max(1, ne // 2)
+                    flat_early = ne >= 5 and abs(_med(hy[half:ne]) - _med(hy[:half])) < 0.15
+                    if not flat_early:
+                        break
         floor.update(low)
     return floor
 
 def _inactive_set(t, y, floor):
-    """Floor readings that count as inactive for A/B: all floor readings unless the
-    whole floor cluster is tiny (<=3) and isolated -> glitches during active periods."""
+    """Floor readings that count as inactive for A/B.
+
+    An isolated interior floor reading flanked by active readings is a
+    low glitch during an active period, not an inactive period, however
+    many such glitches occur. Floor readings in a run of >=2, or at
+    either edge, count as inactive.
+    """
     n = len(y)
     if not floor:
         return set()
-    if len(floor) <= 3:
-        iso = True
-        for i in floor:
-            # glitch if neighbours exist on both sides and are active
-            if i == 0 or i == n - 1:
-                iso = False
-                break
-            if (i - 1) in floor or (i + 1) in floor:
-                iso = False
-                break
-        if iso:
-            return set()
-    return set(floor)
+    inactive = set()
+    run = []
+    for i in sorted(floor) + [None]:
+        if run and (i is None or i != run[-1] + 1):
+            if len(run) >= 2 or run[0] == 0 or run[0] == n - 1:
+                inactive.update(run)
+            run = []
+        if i is not None:
+            run.append(i)
+    return inactive
 
 def _seg_costs(y):
     n = len(y)
@@ -580,14 +593,9 @@ def classify(t, v):
                 if b >= 0 and b + 2 * c * U >= 0:
                     best = min(best, ww - b * w1 - c * w2)
             return max(best, 0.0)
-        # segment medians via insertion
-        med = [[0.0] * (mm + 1) for _ in range(mm)]
-        for j0 in range(mm):
-            s = []
-            for k0 in range(j0 + 1, mm + 1):
-                bisect.insort(s, yy[k0 - 1])
-                nn = len(s)
-                med[j0][k0] = s[nn // 2] if nn % 2 else 0.5 * (s[nn // 2 - 1] + s[nn // 2])
+        # Segment median for the chosen (bj, k) only: the full insertion
+        # matrix entry med[bj][k] equals _med(yy[bj:k]), so computing it
+        # lazily per k gives identical results without O(mm^3) work.
         best = None
         bk = -1
         best_j = 0
@@ -599,7 +607,7 @@ def classify(t, v):
                 if c < bc:
                     bc = c
                     bj = j
-            a = med[bj][k]
+            a = _med(yy[bj:k])
             tot = bc + quadcost(k, a)
             if best is None or tot < best:
                 best = tot
